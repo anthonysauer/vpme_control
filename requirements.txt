@@ -1,0 +1,10 @@
+# Tested with Python 3.12, jax 0.12.1, optax 0.2.9.
+# The field solve differentiates through jax.lax.linalg.tridiagonal_solve; `pytest` checks that your JAX supports it.
+jax
+optax
+numpy
+scipy
+matplotlib
+pillow      # GIF export
+pytest
+jupyter
