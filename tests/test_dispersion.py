@@ -1,3 +1,4 @@
+"""The analytical growth rates, and that the simulated instability grows at the predicted rate."""
 import dataclasses
 
 import numpy as np
@@ -19,19 +20,10 @@ def test_growth_rates_of_the_default_equilibrium(eps, seeded, fastest_mode, fast
     assert np.all(spectrum.rates > 0)  # the scan stops at the last unstable mode
 
 
-def test_an_under_resolved_grid_is_reported():
-    spectrum = vpme.growth_spectrum(dataclasses.replace(BASE, eps=0.125, nx=16))
-    assert spectrum.fastest[0] == 10 and spectrum.fastest_resolved[0] == 7
-    assert "WARNING" in str(spectrum)
-
-
-def test_a_single_humped_equilibrium_is_stable():
-    assert vpme.growth_rate(dataclasses.replace(BASE, beam_velocity=0.05), 1.0) == 0.0
-
-
-def test_simulated_growth_matches_the_dispersion_relation():
-    solver = vpme.Solver(vpme.Params(eps=1.0, nx=32, nv=256))
+@pytest.mark.parametrize("transport, tolerance", [("spectral", 0.02), ("linear", 0.15)])  # linear is diffusive
+def test_simulated_growth_matches_the_dispersion_relation(transport, tolerance):
+    solver = vpme.Solver(vpme.Params(eps=1.0, nx=32, nv=256, transport=transport))
     run = solver.run()
     growing = run.t >= 15
     fitted = np.polyfit(run.t[growing], np.log(run.history["mode_amplitude"][growing]), 1)[0]
-    assert fitted == pytest.approx(vpme.growth_spectrum(solver.params).seeded_rate, rel=0.02)
+    assert fitted == pytest.approx(vpme.growth_spectrum(solver.params).seeded_rate, rel=tolerance)

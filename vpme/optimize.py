@@ -26,11 +26,14 @@ from .solver import DEFAULT_STEPS_PER_BLOCK, Run, Solver, trapezoid
 
 
 class Objective:
-    """J as a function of control parameters, for a fixed solver and initial condition.
+    """J as a function of control parameters, for a fixed solver.
 
     control_from_params: maps the parameters (any pytree of arrays) to a control, using jax.numpy.
-    Horizons are rounded up to whole blocks of `steps_per_block` steps (see `Solver.simulate`); each distinct
-    horizon is compiled once.
+    normalize: divide J by the electric energy of the initial condition, so that perturbations of every size
+    weigh equally.
+    The initial condition is the solver's own unless `f0` is passed; a batch of them, of shape (batch, nx, nv),
+    gives the mean of J over the batch.  Horizons are rounded up to whole blocks of `steps_per_block` steps (see
+    `Solver.simulate`); each distinct horizon is compiled once.
 
     The control is built outside the compiled simulation, exactly as `run` builds it, so `cost(params, T)` equals
     `run(params).integrated_energy(T)` plus the control penalty to the last digit.  That matters once the eruption
@@ -38,21 +41,31 @@ class Objective:
     """
 
     def __init__(self, solver: Solver, control_from_params: Callable, control_weight: float = 0.0,
-                 steps_per_block: int = DEFAULT_STEPS_PER_BLOCK):
+                 normalize: bool = False, steps_per_block: int = DEFAULT_STEPS_PER_BLOCK):
         if solver.params.n_steps % steps_per_block:
             raise ValueError("the run length must be a whole number of blocks")
         self.solver = solver
         self.control_from_params = control_from_params
         self.control_weight = control_weight
+        self.normalize = normalize
         self.steps_per_block = steps_per_block
         self._cost = jax.jit(self._control_cost, static_argnames="n_steps")
         self._cost_and_grad = jax.jit(jax.value_and_grad(self._control_cost, allow_int=True),
                                       static_argnames="n_steps")
 
-    def _control_cost(self, control, n_steps):
+    def _control_cost(self, control, f0, n_steps):
         solver, dt = self.solver, self.solver.params.dt
-        _, history, _ = solver.simulate(control, solver.f0, n_steps, self.steps_per_block)
-        return trapezoid(history["electric_energy"], dt) + self.control_weight * dt * history["control_energy"].sum()
+
+        def cost(f0):
+            _, history, _ = solver.simulate(control, f0, n_steps, self.steps_per_block)
+            energy = history["electric_energy"]
+            J = trapezoid(energy, dt) + self.control_weight * dt * history["control_energy"].sum()
+            return J / energy[0] if self.normalize else J
+
+        return cost(f0) if f0.ndim == 2 else jax.vmap(cost)(f0).mean()
+
+    def _initial_condition(self, f0):
+        return self.solver.f0 if f0 is None else jnp.asarray(f0)
 
     def steps(self, horizon: float) -> int:
         """Steps covering `horizon`: rounded up to whole blocks, at most the run length."""
@@ -66,18 +79,19 @@ class Objective:
         target = p.t_end if math.isnan(eruption_time) else eruption_time + margin
         return self.steps(target) * p.dt
 
-    def cost(self, params, horizon: float):
-        return self._cost(self.control_from_params(params), n_steps=self.steps(horizon))
+    def cost(self, params, horizon: float, f0=None):
+        return self._cost(self.control_from_params(params), self._initial_condition(f0), n_steps=self.steps(horizon))
 
-    def cost_and_grad(self, params, horizon: float):
+    def cost_and_grad(self, params, horizon: float, f0=None):
         """J and its gradient: reverse-mode through the simulation, then through `control_from_params`."""
         control, pull_back = jax.vjp(self.control_from_params, params)
-        cost, control_gradient = self._cost_and_grad(control, n_steps=self.steps(horizon))
+        cost, control_gradient = self._cost_and_grad(control, self._initial_condition(f0),
+                                                     n_steps=self.steps(horizon))
         return cost, pull_back(control_gradient)[0]
 
-    def run(self, params) -> Run:
-        """Full-length run under the control for `params`."""
-        return self.solver.run(self.control_from_params(params))
+    def run(self, params, f0=None) -> Run:
+        """Full-length run under the control for `params`, from one initial condition."""
+        return self.solver.run(self.control_from_params(params), f0)
 
 
 class Landscape(NamedTuple):

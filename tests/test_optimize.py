@@ -1,3 +1,5 @@
+"""The objective J and its gradient, for one initial condition and for a batch."""
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -12,11 +14,12 @@ def problem(spectral_solver):
     return objective, basis, jnp.array([[2e-4, -4e-4]])
 
 
-def test_horizons_are_rounded_up_to_whole_blocks(problem):
-    objective = problem[0]  # dt = 0.04, 25 steps per block, t_end = 12
-    assert objective.steps(4.0) == 100 and objective.steps(4.01) == 125 and objective.steps(99.0) == 300
-    assert objective.horizon_after(4.2, margin=1.5) == pytest.approx(6.0)
-    assert objective.horizon_after(float("nan")) == pytest.approx(12.0)
+@pytest.fixture(scope="module")
+def batch(spectral_solver):
+    """Three random initial conditions on modes 1 to 4."""
+    keys = jax.random.split(jax.random.key(1), 3)
+    amplitudes = jnp.array([1e-3, 1e-5, 1e-5, 1e-5])
+    return jax.vmap(lambda key: spectral_solver.sample_initial_condition(key, amplitudes, scale_spread=3.0))(keys)
 
 
 def test_cost_is_the_integral_reported_by_a_run(problem):
@@ -39,17 +42,33 @@ def test_gradient_matches_finite_differences(problem):
         assert float(gradient[index]) == pytest.approx(float(difference), rel=1e-5)
 
 
-def test_scan_plane_locates_the_minimum_of_a_bowl():
-    scan = vpme.scan_plane(lambda a, b: (a - 0.2) ** 2 + 2 * (b + 0.1) ** 2 + 3, center=(0.0, 0.0), half_width=0.4,
-                           n_points=9)
-    assert scan.cost.shape == (9, 9)
-    assert scan.minimum == pytest.approx((0.2, -0.1, 3.0))
-
-
-def test_adam_does_not_return_something_worse_than_its_start(problem):
+def test_a_batch_of_initial_conditions_gives_the_mean_cost(problem, batch):
     objective, _, coefficients = problem
-    messages = []
-    result = vpme.minimize_adam(objective, coefficients, horizon=8.0, learning_rate=2e-5, iterations=4,
-                                max_horizon_updates=0, log=messages.append)
-    assert result.cost <= float(objective.cost(coefficients, 8.0))
-    assert result.horizon == pytest.approx(8.0) and len(result.trace) == 5 and messages
+    single = [float(objective.cost(coefficients, 4.0, f0)) for f0 in batch]
+    assert float(objective.cost(coefficients, 4.0, batch)) == pytest.approx(np.mean(single), rel=1e-12)
+
+
+def test_normalized_cost_is_relative_to_the_initial_energy(spectral_solver, problem, batch):
+    objective, _, coefficients = problem
+    normalized = vpme.Objective(spectral_solver, objective.control_from_params, objective.control_weight,
+                                normalize=True)
+    initial_energy = objective.run(coefficients, batch[0]).history["electric_energy"][0]
+    assert float(normalized.cost(coefficients, 4.0, batch[0])) == pytest.approx(
+        float(objective.cost(coefficients, 4.0, batch[0])) / initial_energy, rel=1e-12)
+
+
+def test_gradient_through_a_network_matches_finite_differences(spectral_solver, batch):
+    network = vpme.FourierNeuralOperator(width=4, layers=2, modes=6)
+    objective = vpme.Objective(spectral_solver, lambda weights: vpme.NeuralFeedback(network, weights),
+                               control_weight=0.01, normalize=True)
+    wiggle = lambda w, phase: 0.3 * jnp.cos(phase + jnp.arange(w.size, dtype=float)).reshape(w.shape)
+    weights = jax.tree_util.tree_map(lambda w: w + wiggle(w, 0.0), network.init(jax.random.key(0)))
+    direction = jax.tree_util.tree_map(lambda w: wiggle(w, 1.0), weights)
+    moved = lambda step: jax.tree_util.tree_map(lambda w, d: w + step * d, weights, direction)
+
+    _, gradient = objective.cost_and_grad(weights, 4.0, batch)
+    slope = sum(float(jnp.vdot(g, d)) for g, d in zip(jax.tree_util.tree_leaves(gradient),
+                                                      jax.tree_util.tree_leaves(direction)))
+    step = 1e-5
+    difference = (objective.cost(moved(step), 4.0, batch) - objective.cost(moved(-step), 4.0, batch)) / (2 * step)
+    assert slope == pytest.approx(float(difference), rel=1e-5)

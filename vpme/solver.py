@@ -150,13 +150,31 @@ class Solver:
         beams = (jnp.exp(-0.5 * ((self.v - p.beam_velocity) / p.beam_spread) ** 2)
                  + jnp.exp(-0.5 * ((self.v + p.beam_velocity) / p.beam_spread) ** 2))
         self.equilibrium = beams / (beams.sum() * p.dv)  # mu(v), unit density on the grid
-        perturbation = p.amplitude * jnp.cos(p.wavenumber(p.mode) * self.x)
-        self.f0 = (1 + perturbation)[:, None] * self.equilibrium[None, :]
+        self.f0 = self.initial_condition(p.amplitude * jnp.cos(p.wavenumber(p.mode) * self.x))
 
         edge = max(float(self.equilibrium[0]), float(self.equilibrium[-1]))
         if p.transport == "spectral" and edge > 1e-12 * float(self.equilibrium.max()):
             raise ValueError("spectral transport treats v as periodic: the equilibrium must vanish at +-v_max")
         self._simulate = jax.jit(self.simulate, static_argnames=("n_steps", "steps_per_block", "keep_frames"))
+
+    # ---- initial conditions --------------------------------------------------------------------------------
+
+    def initial_condition(self, density_perturbation):
+        """f0(x, v) = (1 + density_perturbation(x)) mu(v)."""
+        return (1 + density_perturbation)[:, None] * self.equilibrium[None, :]
+
+    def sample_initial_condition(self, key, amplitudes, scale_spread: float = 1.0):
+        """Random initial condition whose density perturbation is  s sum_k amplitudes[k - 1] cos(k-th mode + phase_k).
+
+        The phases are independent and uniform.  The common factor s is log-uniform on
+        [1 / scale_spread, scale_spread].  Pure JAX: `jax.vmap` over keys gives a batch of initial conditions."""
+        phase_key, scale_key = jax.random.split(key)
+        amplitudes = jnp.asarray(amplitudes)
+        modes = jnp.arange(1, amplitudes.shape[0] + 1)
+        phases = jax.random.uniform(phase_key, amplitudes.shape, maxval=2 * jnp.pi)
+        waves = jnp.cos(self.params.wavenumber(1) * modes[:, None] * self.x[None, :] + phases[:, None])
+        scale = scale_spread ** jax.random.uniform(scale_key, minval=-1.0, maxval=1.0)
+        return self.initial_condition(scale * amplitudes @ waves)
 
     # ---- transport -----------------------------------------------------------------------------------------
 
@@ -231,10 +249,10 @@ class Solver:
         """One Strang step.  Returns the new state and the external field that was applied."""
         dt = self.params.dt
         f = self.transport_x(state.f, dt / 2)
-        rho = self.density(f)
-        U = self.solve_potential(rho, state.U)
-        H, control_state = control.field(self, state.control, state.t + dt / 2, rho)
-        f = self.transport_v(f, self.electric_field(U) + H, dt)
+        U = self.solve_potential(self.density(f), state.U)
+        E = self.electric_field(U)
+        H, control_state = control.field(self, state.control, state.t + dt / 2, E)
+        f = self.transport_v(f, E + H, dt)
         f = self.transport_x(f, dt / 2)
         U = self.solve_potential(self.density(f), U)  # potential of the new state: diagnostics and next guess
         return State(f, U, control_state, state.t + dt), H

@@ -3,16 +3,17 @@
 A control is any object with two methods,
 
     initial_state(solver, f0)          -> state carried from step to step (None if there is none)
-    field(solver, state, t, rho)       -> (H, new state)
+    field(solver, state, t, E)         -> (H, new state)
 
-`field` is called once per time step with the mid-step time t and the ion density rho(x) at that time (what a
-sensor would observe), and returns the field applied during the step.  It is traced by JAX, so it must be
-written with jax.numpy.  Declaring a control as a NamedTuple makes its array fields differentiable inputs and lets
-the compiled solver be reused when only their values change.
+`field` is called once per time step with the mid-step time t and the self-consistent field E(x) at that time (what
+a sensor would observe), and returns the external field applied during the step.  It is traced by JAX, so it must
+be written with jax.numpy.  Declaring a control as a NamedTuple makes its array fields differentiable inputs and
+lets the compiled solver be reused when only their values change.
 """
 from __future__ import annotations
 
-from typing import NamedTuple
+from dataclasses import dataclass
+from typing import Any, Callable, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -22,7 +23,7 @@ class NoControl(NamedTuple):
     def initial_state(self, solver, f0):
         return None
 
-    def field(self, solver, state, t, rho):
+    def field(self, solver, state, t, E):
         return jnp.zeros(solver.params.nx), state
 
 
@@ -34,7 +35,7 @@ class StaticField(NamedTuple):
     def initial_state(self, solver, f0):
         return None
 
-    def field(self, solver, state, t, rho):
+    def field(self, solver, state, t, E):
         return self.H, state
 
 
@@ -49,11 +50,34 @@ class LinearFeedforward(NamedTuple):
     def initial_state(self, solver, f0):
         return f0 - solver.equilibrium[None, :]
 
-    def field(self, solver, streaming, t, rho):
+    def field(self, solver, streaming, t, E):
         half_step = solver.params.dt / 2
         streaming = solver.transport_x(streaming, half_step)  # now at mid-step
         H = -solver.linearized_field(solver.density(streaming))
         return H, solver.transport_x(streaming, half_step)
+
+
+@dataclass(frozen=True)
+class NeuralFeedback:
+    """Feedback through a network N from policies.py:  H = |E| (N(E / |E|) - mean over x),  |E| the rms of E.
+
+    The network always sees a field of unit size and H scales with E, as for a linear feedback.  Removing the mean
+    matters because a uniform H only accelerates the plasma as a whole.  `network` is fixed; `weights` are the
+    differentiable inputs."""
+
+    network: Callable
+    weights: Any
+
+    def initial_state(self, solver, f0):
+        return None
+
+    def field(self, solver, state, t, E):
+        size = jnp.sqrt(jnp.mean(E ** 2) + 1e-300)  # the offset keeps E = 0 from dividing by zero
+        H = self.network(self.weights, E / size)
+        return size * (H - H.mean()), state
+
+
+jax.tree_util.register_dataclass(NeuralFeedback, data_fields=["weights"], meta_fields=["network"])
 
 
 class FourierBasis:
