@@ -57,6 +57,18 @@ class LinearFeedforward(NamedTuple):
         return H, solver.transport_x(streaming, half_step)
 
 
+class ProportionalFeedback(NamedTuple):
+    """H = -gain E: oppose the observed field.  The reference for learned feedback; gain 0 is no control."""
+
+    gain: jax.Array | float
+
+    def initial_state(self, solver, f0):
+        return None
+
+    def field(self, solver, state, t, E):
+        return -self.gain * E, state
+
+
 @dataclass(frozen=True)
 class NeuralFeedback:
     """Feedback through a network N from policies.py:  H = |E| (N(E / |E|) - mean over x),  |E| the rms of E.

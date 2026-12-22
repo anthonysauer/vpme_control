@@ -29,6 +29,7 @@ def test_cost_is_the_integral_reported_by_a_run(problem):
     control_energy = 0.5 * float(jnp.sum(basis.field(coefficients) ** 2)) * objective.solver.params.dx
     expected = run.integrated_energy(t_max=8.0) + objective.control_weight * control_energy * 8.0
     assert float(objective.cost(coefficients, 8.0)) == pytest.approx(expected, rel=1e-13)
+    assert objective.cost_of_run(run, 8.0) == pytest.approx(expected, rel=1e-13)
     assert float(objective.cost_and_grad(coefficients, 8.0)[0]) == pytest.approx(expected, rel=1e-13)
 
 
@@ -42,10 +43,13 @@ def test_gradient_matches_finite_differences(problem):
         assert float(gradient[index]) == pytest.approx(float(difference), rel=1e-5)
 
 
-def test_a_batch_of_initial_conditions_gives_the_mean_cost(problem, batch):
-    objective, _, coefficients = problem
-    single = [float(objective.cost(coefficients, 4.0, f0)) for f0 in batch]
-    assert float(objective.cost(coefficients, 4.0, batch)) == pytest.approx(np.mean(single), rel=1e-12)
+def test_evaluating_each_initial_condition_averages_to_the_batch_cost(spectral_solver, batch):
+    """The reference numbers (`evaluate`, one run per sample) and the training loss (`cost` on a batch) agree."""
+    objective = vpme.Objective(spectral_solver, vpme.ProportionalFeedback, control_weight=0.01, normalize=True)
+    evaluation = objective.evaluate(0.5, batch, horizons=(4.0, 8.0))
+    assert evaluation.cost.shape == (3, 2) and evaluation.eruption_time.shape == (3,)
+    for column, horizon in enumerate((4.0, 8.0)):
+        assert float(objective.cost(0.5, horizon, batch)) == pytest.approx(evaluation.cost[:, column].mean(), rel=1e-12)
 
 
 def test_normalized_cost_is_relative_to_the_initial_energy(spectral_solver, problem, batch):

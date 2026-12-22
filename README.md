@@ -10,7 +10,8 @@ on a periodic domain in x, where `H(t, x)` is an external control field.
 
     vpme/
         solver.py        Params, Solver, Run: the JAX solver (one implementation for runs and for gradients)
-        control.py       NoControl, StaticField, LinearFeedforward, NeuralFeedback, FourierBasis
+        control.py       NoControl, StaticField, LinearFeedforward, ProportionalFeedback, NeuralFeedback,
+                         FourierBasis
         policies.py      FourierNeuralOperator, FourierMLP: networks for NeuralFeedback
         dispersion.py    analytical growth rates of the two-beam equilibrium
         optimize.py      Objective, scan_plane, minimize_adam
@@ -18,6 +19,7 @@ on a periodic domain in x, where `H(t, x)` is an external control field.
         plotting.py      figures
     tests/               checks of the parts where an error would be silent (pytest, under a minute)
     two_stream.ipynb     driver notebook: epsilon sweep, growth rates, figures, static-field optimization
+    train_feedback.ipynb driver notebook: random initial conditions and reference runs for feedback control
 
 ## Setup
 
@@ -96,6 +98,10 @@ weights = network.init(jax.random.key(1))                     # untrained: appli
 objective = vpme.Objective(solver, lambda w: vpme.NeuralFeedback(network, w), control_weight=0.01, normalize=True)
 cost, gradient = objective.cost_and_grad(weights, horizon=3.0, f0=batch)   # mean over the batch
 ```
+
+`objective.evaluate(params, initial_conditions, horizons)` runs every initial condition to the end and returns
+the cost over each horizon and the eruption time, one row per initial condition. The reference to compare a
+network with is the constant-gain feedback `vpme.ProportionalFeedback(gain)`, H = -gain E.
 
 **A new diagnostic** is one more entry in `Solver.diagnostics`; it then appears in `run.history` and in the saved
 `diagnostics.npz` / `diagnostics.csv`.

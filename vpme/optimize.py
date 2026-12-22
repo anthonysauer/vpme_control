@@ -25,6 +25,13 @@ import optax
 from .solver import DEFAULT_STEPS_PER_BLOCK, Run, Solver, trapezoid
 
 
+class Evaluation(NamedTuple):
+    """A control on a set of initial conditions (see `Objective.evaluate`)."""
+
+    cost: np.ndarray  # cost[i, j]: J of initial condition i over horizon j
+    eruption_time: np.ndarray  # one per initial condition; nan where the run does not erupt
+
+
 class Objective:
     """J as a function of control parameters, for a fixed solver.
 
@@ -54,15 +61,18 @@ class Objective:
                                       static_argnames="n_steps")
 
     def _control_cost(self, control, f0, n_steps):
-        solver, dt = self.solver, self.solver.params.dt
-
         def cost(f0):
-            _, history, _ = solver.simulate(control, f0, n_steps, self.steps_per_block)
-            energy = history["electric_energy"]
-            J = trapezoid(energy, dt) + self.control_weight * dt * history["control_energy"].sum()
-            return J / energy[0] if self.normalize else J
+            _, history, _ = self.solver.simulate(control, f0, n_steps, self.steps_per_block)
+            return self._history_cost(history, n_steps)
 
         return cost(f0) if f0.ndim == 2 else jax.vmap(cost)(f0).mean()
+
+    def _history_cost(self, history, n_steps):
+        """J over the first `n_steps` steps of a history (JAX or NumPy arrays)."""
+        dt = self.solver.params.dt
+        energy, effort = history["electric_energy"][: n_steps + 1], history["control_energy"][: n_steps + 1]
+        J = trapezoid(energy, dt) + self.control_weight * dt * effort.sum()
+        return J / energy[0] if self.normalize else J
 
     def _initial_condition(self, f0):
         return self.solver.f0 if f0 is None else jnp.asarray(f0)
@@ -92,6 +102,16 @@ class Objective:
     def run(self, params, f0=None) -> Run:
         """Full-length run under the control for `params`, from one initial condition."""
         return self.solver.run(self.control_from_params(params), f0)
+
+    def cost_of_run(self, run: Run, horizon: float) -> float:
+        """J over `horizon` read off a finished run: what `cost` returns for its control and initial condition."""
+        return float(self._history_cost(run.history, self.steps(horizon)))
+
+    def evaluate(self, params, initial_conditions, horizons, eruption_threshold: float = 1e-3) -> Evaluation:
+        """One full-length run per initial condition: J over each horizon, and the eruption time."""
+        runs = [self.run(params, f0) for f0 in initial_conditions]
+        return Evaluation(cost=np.array([[self.cost_of_run(run, horizon) for horizon in horizons] for run in runs]),
+                          eruption_time=np.array([run.eruption_time(eruption_threshold) for run in runs]))
 
 
 class Landscape(NamedTuple):
